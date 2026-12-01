@@ -88,21 +88,40 @@ func TestRecentWindowRemovePrompt(t *testing.T) {
 	require.Equal(t, [][]blockHash{{1, 2}}, w.snapshot("ep"))
 }
 
+// windowSlots returns the content slots of "ep", including empty withdrawn
+// prompts, and the generation of the first element.
+func windowSlots(w *recentWindow) ([][]blockHash, uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	buf := w.pending["ep"]
+	if buf == nil {
+		return nil, 0
+	}
+	var prompts [][]blockHash
+	for _, slot := range buf.slots[buf.start:] {
+		if slot.drop {
+			continue
+		}
+		prompts = append(prompts, append([]blockHash(nil), slot.hashes...))
+	}
+	return prompts, buf.base
+}
+
 func TestRecentWindowGenerationAdvancesWithTrimmedPrompts(t *testing.T) {
 	w := newRecentWindow(4)
 	w.record("ep", []blockHash{1, 2})
 	w.record("ep", []blockHash{3})
-	prompts, base := w.snapshotWindow("ep")
+	prompts, base := windowSlots(w)
 	require.Equal(t, [][]blockHash{{1, 2}, {3}}, prompts)
 	require.Zero(t, base)
 
 	w.record("ep", []blockHash{4, 5, 6})
-	prompts, base = w.snapshotWindow("ep")
+	prompts, base = windowSlots(w)
 	require.Equal(t, [][]blockHash{{3}, {4, 5, 6}}, prompts)
 	require.Equal(t, uint64(1), base, "generation 1 still names prompt {3}")
 
 	w.forget("ep")
-	_, base = w.snapshotWindow("ep")
+	_, base = windowSlots(w)
 	require.Zero(t, base)
 }
 
@@ -112,7 +131,7 @@ func TestRecentWindowRemovePromptKeepsLaterGenerations(t *testing.T) {
 	w.record("ep", []blockHash{3, 4})
 	w.record("ep", []blockHash{5, 6})
 	w.removePrompt("ep", []blockHash{3, 4})
-	prompts, base := w.snapshotWindow("ep")
+	prompts, base := windowSlots(w)
 	require.Equal(t, [][]blockHash{{1, 2}, nil, {5, 6}}, prompts)
 	require.Zero(t, base, "a withdrawn slot that is not oldest keeps its generation")
 	require.Equal(t, [][]blockHash{{1, 2}, {5, 6}}, w.snapshot("ep"))
@@ -127,7 +146,7 @@ func TestRecentWindowRemoveOldestDropsLeadingSlot(t *testing.T) {
 	w.record("ep", []blockHash{3, 4})
 	w.record("ep", []blockHash{5, 6})
 	w.removePrompt("ep", []blockHash{1, 2})
-	prompts, base := w.snapshotWindow("ep")
+	prompts, base := windowSlots(w)
 	require.Equal(t, [][]blockHash{{3, 4}, {5, 6}}, prompts)
 	require.Equal(t, uint64(1), base, "generation 1 still names prompt {3, 4}")
 	set := w.sequenced("ep")
@@ -144,7 +163,8 @@ func TestRecentWindowWithdrawalsStayWithinCap(t *testing.T) {
 		h := []blockHash{blockHash(100 + i)}
 		w.record("ep", h)
 		w.removePrompt("ep", h)
-		require.LessOrEqual(t, len(w.pending["ep"]), maxSlots)
+		win := w.pending["ep"]
+		require.LessOrEqual(t, len(win.slots)-win.start, maxSlots)
 		set := w.sequenced("ep")
 		require.GreaterOrEqual(t, set.SequenceTip(), tip)
 		tip = set.SequenceTip()
@@ -529,4 +549,43 @@ func TestExtractIgnoresStaleDelete(t *testing.T) {
 		Endpoint: live,
 	}))
 	require.Nil(t, producer.recent.snapshot(endpointID))
+}
+
+func TestExtractDeleteDropsIndexerEntries(t *testing.T) {
+	cfg := defaultConfig
+	cfg.AutoTune = false
+	producer, err := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
+	require.NoError(t, err)
+
+	podID := k8stypes.NamespacedName{Namespace: "ns", Name: "decode-0"}
+	serverID := ServerID(podID)
+	hashes := []blockHash{1, 2, 3}
+	live := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: podID}, fwkdl.NewMetrics())
+	require.NoError(t, producer.Extract(context.Background(), fwkdl.EndpointEvent{
+		Type:     fwkdl.EventAddOrUpdate,
+		Endpoint: live,
+	}))
+	producer.indexerInst.Add(hashes, server{ServerID: serverID})
+
+	stale := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: podID}, fwkdl.NewMetrics())
+	require.NoError(t, producer.Extract(context.Background(), fwkdl.EndpointEvent{
+		Type:     fwkdl.EventDelete,
+		Endpoint: stale,
+	}))
+	require.Equal(t, []int{3}, producer.indexerInst.MatchLongestPrefix(hashes, []ServerID{serverID}),
+		"stale delete for a replaced endpoint must not drop the live endpoint's entries")
+
+	require.NoError(t, producer.Extract(context.Background(), fwkdl.EndpointEvent{
+		Type:     fwkdl.EventDelete,
+		Endpoint: live,
+	}))
+	require.NotContains(t, producer.indexerInst.Pods(), serverID)
+
+	returning := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: podID}, fwkdl.NewMetrics())
+	require.NoError(t, producer.Extract(context.Background(), fwkdl.EndpointEvent{
+		Type:     fwkdl.EventAddOrUpdate,
+		Endpoint: returning,
+	}))
+	require.Equal(t, []int{0}, producer.indexerInst.MatchLongestPrefix(hashes, []ServerID{serverID}),
+		"an endpoint that returns under the same name must start without the deleted endpoint's entries")
 }

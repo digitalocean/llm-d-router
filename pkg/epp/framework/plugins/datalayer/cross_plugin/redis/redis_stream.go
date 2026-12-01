@@ -545,8 +545,12 @@ func (s *RedisSyncer) storeStreamAggregate(read *streamRead, aggregate func([]an
 		return 0
 	}
 	var value any
-	if prev, ok := s.cache.Load(hashKey); ok && !read.changed {
-		value = prev.(*aggregateCacheEntry).value
+	var version uint64
+	prev, ok := s.cache.Load(hashKey)
+	if ok && !read.changed {
+		entry := prev.(*aggregateCacheEntry)
+		value = entry.value
+		version = entry.version
 	} else {
 		values := make([]any, 0, peers)
 		for _, id := range slices.Sorted(maps.Keys(read.next)) {
@@ -560,8 +564,16 @@ func (s *RedisSyncer) storeStreamAggregate(read *streamRead, aggregate func([]an
 		} else {
 			value = aggregate(values)
 		}
+		// Do not reuse s.epochs: that counter names stream writer epochs.
+		if ok {
+			version = prev.(*aggregateCacheEntry).version + 1
+		} else {
+			version = 1
+		}
 	}
-	s.cache.Store(hashKey, &aggregateCacheEntry{value: value, streams: read.next, legacyPeers: len(read.legacy)})
+	s.cache.Store(hashKey, &aggregateCacheEntry{
+		value: value, peers: peers, version: version, streams: read.next, legacyPeers: len(read.legacy),
+	})
 	return peers
 }
 
