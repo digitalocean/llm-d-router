@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	goredis "github.com/redis/go-redis/v9"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -149,7 +150,7 @@ func (s *RedisSyncer) storeCursor(hashKey string, c streamCursor) {
 // queueStream appends the elements of v this replica has not stored yet, up to
 // the publish budget, trims elements v no longer holds, and rewrites the
 // marker. TTLs are refreshed even when the budget is spent.
-func (s *RedisSyncer) queueStream(ctx context.Context, pipe goredis.Pipeliner, key fwkdl.StateKey, hashKey string, v fwkdl.SequencedValue) (*streamPublication, []goredis.Cmder) {
+func (s *RedisSyncer) queueStream(ctx context.Context, pipe goredis.Pipeliner, key fwkdl.StateKey, hashKey string, v fwkdl.SequencedValue, ttl time.Duration) (*streamPublication, []goredis.Cmder) {
 	skey := s.streamKey(hashKey, s.replicaID)
 	field := markerField(s.replicaID)
 	base, tip := v.SequenceBase(), v.SequenceTip()
@@ -158,9 +159,9 @@ func (s *RedisSyncer) queueStream(ctx context.Context, pipe goredis.Pipeliner, k
 	var cmds []goredis.Cmder
 	ttls := func() {
 		cmds = append(cmds,
-			pipe.HPExpire(ctx, hashKey, s.stateTTL, field),
-			pipe.PExpire(ctx, skey, s.stateTTL),
-			pipe.PExpire(ctx, hashKey, s.stateTTL))
+			pipe.HPExpire(ctx, hashKey, ttl, field),
+			pipe.PExpire(ctx, skey, ttl))
+		cmds = append(cmds, extendKeyExpiry(ctx, pipe, hashKey, ttl)...)
 		pub.xlen = pipe.XLen(ctx, skey)
 		cmds = append(cmds, pub.xlen)
 	}
@@ -593,12 +594,16 @@ func (s *RedisSyncer) ensureMarker(ctx context.Context, pub *publication) {
 		return
 	}
 	hashKey := pub.hashKey
+	ttl := pub.ttl
+	if ttl <= 0 {
+		ttl = s.stateTTL
+	}
 	skey := s.streamKey(hashKey, s.replicaID)
 	pipe := s.client.Pipeline()
 	pipe.HSet(ctx, hashKey, field, formatMarker(cur))
-	pipe.HPExpire(ctx, hashKey, s.stateTTL, field)
-	pipe.PExpire(ctx, skey, s.stateTTL)
-	pipe.PExpire(ctx, hashKey, s.stateTTL)
+	pipe.HPExpire(ctx, hashKey, ttl, field)
+	pipe.PExpire(ctx, skey, ttl)
+	extendKeyExpiry(ctx, pipe, hashKey, ttl)
 	if _, err := pipe.Exec(ctx); err != nil {
 		if v := ctrl.LoggerFrom(ctx).V(logutil.DEBUG); v.Enabled() {
 			v.Info("redis-syncer: restore stream marker failed", "key", hashKey, "error", err)

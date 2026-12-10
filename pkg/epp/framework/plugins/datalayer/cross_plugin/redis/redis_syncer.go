@@ -219,7 +219,7 @@ func (s *RedisSyncer) coordKey(key fwkdl.StateKey, id string) string {
 
 // set publishes this replica's value and prepares the peer aggregate returned
 // by get.
-func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID string, value any, aggregate func([]any) any) error {
+func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID string, value any, aggregate func([]any) any, ttl time.Duration) error {
 	logger := ctrl.LoggerFrom(ctx)
 
 	data, err := crossreplica.EncodeValue(value)
@@ -230,8 +230,8 @@ func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID st
 	hashKey := s.hashKey(key, endpointID)
 	pipe := s.client.TxPipeline()
 	pipe.HSet(ctx, hashKey, s.replicaID, data)
-	pipe.HPExpire(ctx, hashKey, s.stateTTL, s.replicaID)
-	pipe.PExpire(ctx, hashKey, s.stateTTL)
+	pipe.HPExpire(ctx, hashKey, ttl, s.replicaID)
+	extendKeyExpiry(ctx, pipe, hashKey, ttl)
 	result := pipe.HGetAll(ctx, hashKey)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4 or newer with HPEXPIRE is required: %w", err)
@@ -312,9 +312,28 @@ func (s *RedisSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endp
 	value := spec.Read(endpointID)
 	if _, ok := value.(fwkdl.SequencedValue); ok {
 		read := func(string) any { return value }
-		return s.publishChunk(ctx, spec.StateKey, spec.Aggregate, []string{endpointID}, read)[endpointID]
+		return s.publishChunk(ctx, spec.StateKey, spec.Aggregate, []string{endpointID}, read, s.ttl(spec))[endpointID]
 	}
-	return s.set(ctx, spec.StateKey, endpointID, value, spec.Aggregate)
+	return s.set(ctx, spec.StateKey, endpointID, value, spec.Aggregate, s.ttl(spec))
+}
+
+// ttl is the field and key expiry for spec. A spec can lengthen the syncer's
+// TTL but not shorten it, so its fields never expire between refreshes.
+func (s *RedisSyncer) ttl(spec fwkdl.CrossReplicaSpec) time.Duration {
+	return max(spec.StateTTL, s.stateTTL)
+}
+
+// extendKeyExpiry sets the hash key expiry to ttl when the key has none and
+// otherwise only extends it, so a replica with a shorter TTL never cuts the
+// fields of a replica with a longer one. GT alone cannot set an expiry on a
+// key without one, since Redis treats that as infinite. A replica that still
+// sets the key expiry with a plain PEXPIRE can shorten it; a later call here
+// extends it to at most that call's ttl.
+func extendKeyExpiry(ctx context.Context, pipe goredis.Pipeliner, hashKey string, ttl time.Duration) []goredis.Cmder {
+	return []goredis.Cmder{
+		pipe.Do(ctx, "pexpire", hashKey, ttl.Milliseconds(), "nx"),
+		pipe.Do(ctx, "pexpire", hashKey, ttl.Milliseconds(), "gt"),
+	}
 }
 
 func (s *RedisSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointIDs []string, timeout time.Duration) map[string]error {
@@ -358,20 +377,21 @@ dispatch:
 
 func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplicaSpec, chunk []string) map[string]error {
 	read := func(endpointID string) any { return spec.Read(endpointID) }
-	return s.publishChunk(ctx, spec.StateKey, spec.Aggregate, chunk, read)
+	return s.publishChunk(ctx, spec.StateKey, spec.Aggregate, chunk, read, s.ttl(spec))
 }
 
 type publication struct {
 	endpointID string
 	hashKey    string
 	value      any
+	ttl        time.Duration
 	commands   []goredis.Cmder
 	result     *goredis.MapStringStringCmd
 	// stream is set when value is published as a stream.
 	stream *streamPublication
 }
 
-func (s *RedisSyncer) publishChunk(ctx context.Context, key fwkdl.StateKey, aggregate func([]any) any, chunk []string, read func(string) any) map[string]error {
+func (s *RedisSyncer) publishChunk(ctx context.Context, key fwkdl.StateKey, aggregate func([]any) any, chunk []string, read func(string) any, ttl time.Duration) map[string]error {
 	failures := make(map[string]error)
 	if err := ctx.Err(); err != nil {
 		for _, endpointID := range chunk {
@@ -385,9 +405,9 @@ func (s *RedisSyncer) publishChunk(ctx context.Context, key fwkdl.StateKey, aggr
 	publications := make([]*publication, 0, len(chunk))
 	for _, endpointID := range chunk {
 		value := read(endpointID)
-		pub := &publication{endpointID: endpointID, hashKey: s.hashKey(key, endpointID), value: value}
+		pub := &publication{endpointID: endpointID, hashKey: s.hashKey(key, endpointID), value: value, ttl: ttl}
 		if sequenced, ok := value.(fwkdl.SequencedValue); ok && s.incremental {
-			pub.stream, pub.commands = s.queueStream(ctx, pipe, key, pub.hashKey, sequenced)
+			pub.stream, pub.commands = s.queueStream(ctx, pipe, key, pub.hashKey, sequenced, ttl)
 		} else {
 			data, err := crossreplica.EncodeValue(value)
 			if err != nil {
@@ -396,9 +416,9 @@ func (s *RedisSyncer) publishChunk(ctx context.Context, key fwkdl.StateKey, aggr
 			}
 			pub.commands = []goredis.Cmder{
 				pipe.HSet(ctx, pub.hashKey, s.replicaID, data),
-				pipe.HPExpire(ctx, pub.hashKey, s.stateTTL, s.replicaID),
-				pipe.PExpire(ctx, pub.hashKey, s.stateTTL),
+				pipe.HPExpire(ctx, pub.hashKey, ttl, s.replicaID),
 			}
+			pub.commands = append(pub.commands, extendKeyExpiry(ctx, pipe, pub.hashKey, ttl)...)
 		}
 		pub.result = pipe.HGetAll(ctx, pub.hashKey)
 		pub.commands = append(pub.commands, pub.result)
